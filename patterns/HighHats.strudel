@@ -1,0 +1,1 @@
+$: s("[hh hh hh]*2").bank("tr909").dec(.4)

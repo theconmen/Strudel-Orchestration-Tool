@@ -1,0 +1,22 @@
+{
+  "name": "FirstSong",
+  "loop": false,
+  "cues": [
+    {
+      "pattern_name": "Drums",
+      "start_offset": 0.0,
+      "duration": 30.0,
+      "fade_in": 0.0,
+      "fade_out": 0.0,
+      "label": ""
+    },
+    {
+      "pattern_name": "HighHats",
+      "start_offset": 5.0,
+      "duration": 25.0,
+      "fade_in": 0.0,
+      "fade_out": 0.0,
+      "label": ""
+    }
+  ]
+}
