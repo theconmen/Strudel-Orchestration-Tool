@@ -269,7 +269,7 @@ def cmd_delete(engine: PlaybackEngine):
 
 def main():
     parser = argparse.ArgumentParser(description="Strudel Orchestrator")
-    parser.add_argument("--url", default="http://localhost:4321", help="Strudel REPL URL")
+    parser.add_argument("--url", default="http://localhost:3009", help="Strudel REPL URL")
     parser.add_argument("--mock", action="store_true", help="Use mock bridge (no browser)")
     args = parser.parse_args()
 
@@ -284,13 +284,13 @@ def main():
     bridge.connect()
 
     # Wire engine callbacks
-    def on_play(name: str, code: str):
-        bridge.load_and_play(code)
+    def on_update(combined_code: str):
+        bridge.load_and_play(combined_code)
 
     def on_stop():
         bridge.stop()
 
-    engine = PlaybackEngine(on_play=on_play, on_stop=on_stop, on_status=set_status)
+    engine = PlaybackEngine(on_update=on_update, on_stop=on_stop, on_status=set_status)
 
     console.print(Panel.fit(
         "[bold magenta]🎵  Strudel Orchestrator[/bold magenta]\n"

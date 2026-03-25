@@ -8,7 +8,7 @@ import time
 import threading
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
-from typing import Optional, Callable
+from typing import Optional, Callable, List, Dict
 from datetime import datetime
 import logging
 
@@ -48,7 +48,7 @@ class PatternCue:
 class Setlist:
     """An ordered collection of timed cues."""
     name: str
-    cues: list[PatternCue] = field(default_factory=list)
+    cues: List[PatternCue] = field(default_factory=list)
     loop: bool = False         # restart setlist when finished
 
     def total_duration(self) -> float:
@@ -86,7 +86,7 @@ class Setlist:
 # Pattern file management
 # ---------------------------------------------------------------------------
 
-def list_patterns() -> list[Path]:
+def list_patterns() -> List[Path]:
     return sorted(PATTERNS_DIR.glob("*.strudel"))
 
 def read_pattern(name: str) -> str:
@@ -105,7 +105,7 @@ def delete_pattern(name: str):
     path = PATTERNS_DIR / f"{name}.strudel"
     path.unlink(missing_ok=True)
 
-def list_setlists() -> list[Path]:
+def list_setlists() -> List[Path]:
     return sorted(SETLISTS_DIR.glob("*.json"))
 
 
@@ -115,51 +115,67 @@ def list_setlists() -> list[Path]:
 
 class PlaybackEngine:
     """
-    Schedules and fires pattern cues from a Setlist.
-    Calls on_play(pattern_name, code) and on_stop() callbacks,
-    which the browser bridge or any other backend can hook into.
+    Schedules cues from a Setlist, maintaining a live set of active patterns.
+
+    Instead of replacing the editor with one pattern at a time, the engine
+    tracks which patterns are currently active and rebuilds a combined Strudel
+    code block whenever that set changes — using Strudel's $: named pattern
+    syntax so multiple patterns can run simultaneously.
+
+    Example of what gets sent to the browser when two patterns are active:
+        $: s("bd sd").bank("tr909")      // beat1
+        $: note("c2 eb2").sound("bass")  // bassline
+
+    When a cue ends, its named block is removed and the editor is updated,
+    silencing just that pattern while others keep playing.
     """
 
     def __init__(
         self,
-        on_play: Callable[[str, str], None],
-        on_stop: Callable[[], None],
+        on_update: Callable[[str], None],   # called with full combined code
+        on_stop: Callable[[], None],         # called when everything stops
         on_status: Optional[Callable[[str], None]] = None,
     ):
-        self.on_play = on_play
+        self.on_update = on_update
         self.on_stop = on_stop
         self.on_status = on_status or (lambda msg: None)
 
         self._thread: Optional[threading.Thread] = None
+        self._watcher_threads: Optional[threading.Thread]
         self._stop_event = threading.Event()
-        self._active_setlist: Optional[Setlist] = None
         self._start_time: Optional[float] = None
-        self._current_cue: Optional[PatternCue] = None
         self.is_running = False
-        self.is_paused = False
+
+        # name → raw code string for every currently-playing pattern
+        self._active_patterns: Dict[str, str] = {}
+        self._lock = threading.Lock()   # protects _active_patterns
 
     # ---- public API -------------------------------------------------------
 
     def play_pattern_now(self, name: str):
-        """Immediately play a single pattern (outside of any setlist)."""
+        """Immediately play a single pattern, replacing everything active."""
         self._cancel_thread()
-        code = read_pattern(name)
-        self.on_play(name, code)
+        with self._lock:
+            self._active_patterns.clear()
+            self._active_patterns[name] = read_pattern(name)
+        self._push_update()
         self.on_status(f"▶  Playing: {name}")
         self.is_running = True
 
     def stop(self):
-        """Stop everything."""
+        """Stop everything and clear the editor."""
         self._cancel_thread()
+        with self._lock:
+            self._active_patterns.clear()
         self.on_stop()
         self.is_running = False
-        self._current_cue = None
         self.on_status("■  Stopped")
 
     def run_setlist(self, setlist: Setlist):
         """Start running a setlist in a background thread."""
         self._cancel_thread()
-        self._active_setlist = setlist
+        with self._lock:
+            self._active_patterns.clear()
         self._stop_event.clear()
         self.is_running = True
         self._thread = threading.Thread(
@@ -171,87 +187,146 @@ class PlaybackEngine:
         self._thread.start()
         self.on_status(f"▶▶ Running setlist: {setlist.name}")
 
+    def active_pattern_names(self) -> List[str]:
+        with self._lock:
+            return list(self._active_patterns.keys())
+
     def elapsed(self) -> float:
         if self._start_time is None:
             return 0.0
         return time.time() - self._start_time
 
-    def current_cue(self) -> Optional[PatternCue]:
-        return self._current_cue
-
     # ---- internals --------------------------------------------------------
 
+    def _build_combined_code(self) -> str:
+        """
+        Combine all active patterns into one Strudel code block.
+
+        Each pattern's code is wrapped in a $: named block so Strudel runs
+        them all simultaneously. The pattern name becomes the $: identifier.
+
+        If a pattern file already starts with $: (the user named it themselves)
+        we use it as-is. Otherwise we wrap it automatically.
+        """
+        blocks = []
+        with self._lock:
+            for name, code in self._active_patterns.items():
+                stripped = code.strip()
+                if stripped.startswith("$:"):
+                    # Already has named pattern syntax — use as-is
+                    blocks.append(stripped)
+                else:
+                    # Wrap every line group as a named pattern
+                    blocks.append(f"$: {stripped}")
+        return "\n\n".join(blocks)
+
+    def _push_update(self):
+        """Rebuild combined code and send it to the browser."""
+        combined = self._build_combined_code()
+        if combined.strip():
+            self.on_update(combined)
+        else:
+            self.on_stop()
+
+    def _add_pattern(self, name: str):
+        """Add a pattern to the active set and update the browser."""
+        try:
+            code = read_pattern(name)
+        except FileNotFoundError:
+            log.warning(f"Pattern '{name}' not found — skipping")
+            return
+        with self._lock:
+            self._active_patterns[name] = code
+        self._push_update()
+        log.info(f"+ added pattern: {name}  (active: {list(self._active_patterns)})")
+
+    def _remove_pattern(self, name: str):
+        """Remove a pattern from the active set and update the browser."""
+        with self._lock:
+            self._active_patterns.pop(name, None)
+        self._push_update()
+        log.info(f"- removed pattern: {name}  (active: {list(self._active_patterns)})")
+
     def _setlist_loop(self, setlist: Setlist):
-        while not self._stop_event.is_set():
-            self._start_time = time.time()
-            sorted_cues = sorted(setlist.cues, key=lambda c: c.start_offset)
+        """
+        Background thread: walk through all cues sorted by start time.
+        Each cue spawns its own mini-thread that waits for the cue's duration
+        then removes the pattern — so multiple cues can overlap freely.
+        """
+        self._start_time = time.time()
 
-            for cue in sorted_cues:
-                if self._stop_event.is_set():
-                    break
+        sorted_cues = sorted(setlist.cues, key=lambda c: c.start_offset)
 
-                # Wait until this cue's start time
-                wait = cue.start_offset - self.elapsed()
-                if wait > 0:
-                    self.on_status(
-                        f"⏳ Next: {cue.pattern_name} in {wait:.1f}s"
-                    )
-                    if self._stop_event.wait(timeout=wait):
-                        break  # was stopped during wait
-
-                if self._stop_event.is_set():
-                    break
-
-                # Fire the cue
-                try:
-                    code = read_pattern(cue.pattern_name)
-                except FileNotFoundError:
-                    log.warning(f"Pattern '{cue.pattern_name}' missing — skipping")
-                    continue
-
-                self._current_cue = cue
-                label = cue.label or cue.pattern_name
-                self.on_play(cue.pattern_name, code)
-                self.on_status(
-                    f"▶  [{label}]  duration={cue.duration}s  "
-                    f"offset={cue.start_offset}s"
-                )
-                log.info(f"CUE: {cue.pattern_name} @ {cue.start_offset}s for {cue.duration}s")
-
-                # If a duration is set, schedule a stop after it
-                if cue.duration > 0:
-                    if self._stop_event.wait(timeout=cue.duration):
-                        break  # stopped during playback
-
-                    # Only auto-stop if this is the last cue OR next cue
-                    # starts later than now (gap between cues)
-                    cue_idx = sorted_cues.index(cue)
-                    if cue_idx < len(sorted_cues) - 1:
-                        next_cue = sorted_cues[cue_idx + 1]
-                        gap = next_cue.start_offset - (cue.start_offset + cue.duration)
-                        if gap > 0.1:
-                            self.on_stop()
-                            self.on_status(
-                                f"⏸  Gap of {gap:.1f}s before next cue"
-                            )
-                    else:
-                        # Last cue — stop after duration
-                        self.on_stop()
-
-            if not setlist.loop or self._stop_event.is_set():
+        # Spawn a watcher thread per cue
+        self._watcher_threads = []
+        for cue in sorted_cues:
+            if self._stop_event.is_set():
                 break
-            else:
+            t = threading.Thread(
+                target=self._run_cue,
+                args=(cue,),
+                daemon=True,
+                name=f"cue-{cue.pattern_name}",
+            )
+            t.start()
+            self._watcher_threads.append(t)
+
+        # Wait for all cue watchers to finish (or stop signal)
+        for t in self._watcher_threads:
+            while t.is_alive():
+                if self._stop_event.wait(timeout=0.1):
+                    break
+
+        if not self._stop_event.is_set():
+            if setlist.loop:
                 self.on_status("🔁 Looping setlist...")
                 time.sleep(0.1)
+                self._setlist_loop(setlist)   # recurse to loop
+                return
 
         self.is_running = False
-        self._current_cue = None
+        with self._lock:
+            self._active_patterns.clear()
+        self.on_stop()
         self.on_status("■  Setlist finished")
         log.info("Setlist runner exited")
 
+    def _run_cue(self, cue: PatternCue):
+        """
+        Thread for a single cue:
+          1. Sleep until start_offset
+          2. Add the pattern (browser updates immediately)
+          3. Sleep for duration
+          4. Remove the pattern (browser updates, others keep playing)
+        """
+        # Wait until this cue's scheduled start time
+        wait = cue.start_offset - self.elapsed()
+        if wait > 0:
+            label = cue.label or cue.pattern_name
+            self.on_status(f"⏳ [{label}] starts in {wait:.1f}s")
+            if self._stop_event.wait(timeout=wait):
+                return  # stopped before cue even started
+
+        if self._stop_event.is_set():
+            return
+
+        # Start the pattern
+        label = cue.label or cue.pattern_name
+        self._add_pattern(cue.pattern_name)
+        self.on_status(
+            f"▶  [{label}]  duration={cue.duration}s  offset={cue.start_offset}s"
+        )
+
+        # Wait for its duration then remove it (0 = play forever)
+        if cue.duration > 0:
+            if not self._stop_event.wait(timeout=cue.duration):
+                self._remove_pattern(cue.pattern_name)
+                self.on_status(f"⏹  [{label}] ended")
+
     def _cancel_thread(self):
-        self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2)
-        self._stop_event.clear()
-        self._thread = None
+        for threads in self._watcher_threads:
+            self._stop_event.set()
+            if self._thread and self._thread.is_alive():
+                self._thread.join(timeout=2)
+            self._stop_event.clear()
+            self._thread = None
